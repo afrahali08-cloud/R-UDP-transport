@@ -65,8 +65,7 @@ class Sender:
         self.sock = sock
         self.channelAddr = channelAddr
         self.buf = RdtBuffer(1)
-        # The application alone assigns indices. The network thread alone
-        # updates the timer, and the buffer's Condition protects its slots.
+        # Application owns nextIndex. Network thread owns deadline.
         self.nextIndex = 0
         self.deadline = None
 
