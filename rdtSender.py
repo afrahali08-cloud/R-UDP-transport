@@ -64,7 +64,11 @@ class Sender:
         """
         self.sock = sock
         self.channelAddr = channelAddr
-        self.buf = RdtBuffer(1)
+        self.protocol = protocol
+        self.window = config.WINDOW
+        self.buf = RdtBuffer(self.window)
+        self.lock = threading.Lock()
+
         # Application owns nextIndex. Network thread owns deadline.
         self.nextIndex = 0
         self.deadline = None
@@ -88,43 +92,88 @@ class Sender:
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
-        while True:
+        running = True
+        while running == True:
             try:
                 self._poll()
             except OSError:
                 self.buf.close()
-                return
+                running = False
 
     def _poll(self):
-        with self.buf.cv:
-            base, nextIndex = self.buf.base, self.buf.next
-            pending = self.buf.get(base)
-        now = time.monotonic()
-        if pending is not None and (self.deadline is None or now >= self.deadline):
-            if self.deadline is not None:
-                segment.traceTimeout(pending.seqNum, base, nextIndex)
-            self.sock.sendto(pending.pack(), self.channelAddr)
-            self.deadline = time.monotonic() + config.RTO_INIT
-            segment.traceSend(pending, base, nextIndex, 1)
-
+        gotData = False
+        data = None
         try:
-            data, addr = self.sock.recvfrom(65535)
+            data, _ = self.sock.recvfrom(65535)
+            gotData = True
         except socket.timeout:
-            return
-        if addr != self.channelAddr:
-            return
+            gotData = False
+
+        if gotData == True:
+            self._handleAck(data)
+
+        self._checkTimer()
+
+    def _handleAck(self, data):
         reason = RDTSegment.validate(data)
-        if reason == "checksum":
-            segment.traceCorrupt(-1)
-        elif reason is not None:
-            segment.traceDrop(-1, reason)
+        if reason != None:
+            if reason == "checksum":
+                segment.traceCorrupt(-1)
+            else:
+                segment.traceDrop(-1, reason)
+            return
+
+        ack = RDTSegment.unpack(data)
+        if ack.isAck == False:
+            return
+
+        newLimit = ack.rcvWin
+        if newLimit > self.window:
+            newLimit = self.window
+        self.buf.setLimit(newLimit)
+
+        base = self.buf.base
+        segment.traceRecv(ack, base, self.buf.next, self.buf.limit)
+
+        if ack.ackNum < base:
+            return
+
+        i = base
+        while i <= ack.ackNum:
+            self.buf.markAcked(i)
+            i = i + 1
+
+        self.lock.acquire()
+        if self.buf.outstanding() == 0:
+            self.deadline = None
         else:
-            ack = RDTSegment.unpack(data)
-            segment.traceRecv(ack, base, nextIndex, 1)
-            if (pending is not None and ack.flags == segment.FLAG_ACK
-                    and ack.ackNum == pending.seqNum):
-                self.deadline = None
-                self.buf.markAcked(base)
+            self.deadline = time.monotonic() + config.RTO_INIT
+        self.lock.release()
+
+    def _checkTimer(self):
+        now = time.monotonic()
+        timedOut = False
+
+        self.lock.acquire()
+        if self.deadline != None and now >= self.deadline:
+            timedOut = True
+            self.deadline = now + config.RTO_INIT
+        self.lock.release()
+
+        if timedOut == False:
+            return
+
+        base = self.buf.base
+        nextSeq = self.buf.next
+        segment.traceTimeout(base, base, nextSeq)
+
+        i = base
+        while i < nextSeq:
+            seg = self.buf.get(i)
+            if seg != None:
+                self.sock.sendto(seg.pack(), self.channelAddr)
+                segment.traceSend(seg, base, nextSeq, self.buf.limit)
+            i = i + 1
 
     def send(self, payload):
         """Hand one segment's worth of data to the protocol.
@@ -138,9 +187,25 @@ class Sender:
         config.PERSIST seconds, transmit anyway.
         """
         seg = RDTSegment(seqNum=self.nextIndex, payload=payload)
-        if not self.buf.putNext(seg):
-            return False
-        self.nextIndex += 1
+
+        placed = False
+        while placed == False:
+            placed = self.buf.putNext(seg, timeout=config.PERSIST)
+            if placed == False:
+                if self.buf.closed == True:
+                    return False
+                if self.buf.limit == 0 and self.buf.outstanding() == 0:
+                    placed = self.buf.putNext(seg, force=True)
+
+        self.nextIndex = self.nextIndex + 1
+        self.sock.sendto(seg.pack(), self.channelAddr)
+        segment.traceSend(seg, self.buf.base, self.buf.next, self.buf.limit)
+
+        self.lock.acquire()
+        if self.deadline == None:
+            self.deadline = time.monotonic() + config.RTO_INIT
+        self.lock.release()
+
         return True
 
     def close(self):
