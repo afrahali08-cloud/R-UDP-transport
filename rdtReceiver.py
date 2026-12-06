@@ -52,7 +52,14 @@ class Receiver:
         """
         self.sock = sock
         self.channelAddr = channelAddr
+        self.protocol = protocol
+        self.window = segment.checkWindow(protocol)
         self.buf = RdtBuffer(config.RCV_BUF)
+
+        self.gotFin = False
+        self.finSeq = None
+        self.lastFinTime = None
+        self.linger = 10 * config.RTO_INIT
 
     def start(self):
         """Start the network thread.
@@ -74,42 +81,119 @@ class Receiver:
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
-        while True:
+        running = True
+        while running == True:
             try:
-                data, addr = self.sock.recvfrom(65535)
-            except socket.timeout:
-                continue
+                self._poll()
+
             except OSError:
-                return
-            if addr != self.channelAddr:
-                continue
-            reason = RDTSegment.validate(data)
+                self.buf.close()
+                running = False
+
+    def _poll(self):
+        gotData = False
+        data = None
+        addr = None
+        try:
+            data, addr = self.sock.recvfrom(65535)
+            gotData = True
+
+        except (socket.timeout, ConnectionResetError):
+            gotData = False
+
+        if gotData == False:
+            return
+        
+        if addr != self.channelAddr:
+            return
+
+        reason = RDTSegment.validate(data)
+        if reason is not None:
             if reason == "checksum":
                 segment.traceCorrupt(-1)
-                continue
-            if reason is not None:
-                segment.traceDrop(-1, reason)
-                continue
 
-            seg = RDTSegment.unpack(data)
-            expected = self.buf.firstEmpty()
-            segment.traceRecv(seg, expected, expected, self.buf.freeSlots())
-            if seg.flags != 0:
-                continue
-            if seg.seqNum == expected and self.buf.putSeqNum(seg, expected):
-                expected += 1
             else:
-                segment.traceDrop(seg.seqNum, "window")
-            if expected:
-                free = self.buf.freeSlots()
-                ack = RDTSegment(
-                    ackNum=expected - 1, flags=segment.FLAG_ACK, rcvWin=free
-                )
-                try:
-                    self.sock.sendto(ack.pack(), self.channelAddr)
-                except OSError:
+                segment.traceDrop(-1, reason)
+
+            return
+
+        seg = RDTSegment.unpack(data)
+        expected = self.buf.firstEmpty()
+        segment.traceRecv(seg, expected, expected, self.buf.freeSlots())
+
+        if seg.isAck:
+            return
+
+        if seg.isFin == True:
+            if self.gotFin == False:
+                if seg.seqNum != segment.mask(expected):
+                    segment.traceDrop(seg.seqNum, "window")
                     return
-                segment.traceSend(ack, expected, expected, free)
+
+                self.gotFin = True
+                self.finSeq = seg.seqNum
+                self.buf.close()
+
+            if seg.seqNum == self.finSeq:
+                self._sendAck(self.finSeq, segment.FLAG_FIN | segment.FLAG_ACK)
+                self.lastFinTime = time.monotonic()
+            return
+
+        if self.gotFin:
+            segment.traceDrop(seg.seqNum, "window")
+            return
+
+        if self.protocol == "gbn":
+            self._handleGbn(seg, expected)
+
+        else:
+            self._handleSr(seg, expected)
+
+    def _handleGbn(self, seg, expected):
+        if seg.seqNum == segment.mask(expected):
+            seg.seqNum = expected
+            placed = self.buf.putSeqNum(seg, expected)
+            if placed == True:
+                expected = expected + 1
+
+            else:
+                segment.traceDrop(segment.mask(expected), "window")
+
+        else:
+            segment.traceDrop(seg.seqNum, "window")
+
+        if expected > 0:
+            self._sendAck(segment.mask(expected - 1), segment.FLAG_ACK)
+
+    def _handleSr(self, seg, expected):
+        wireSeq = seg.seqNum
+
+        if segment.inWindow(wireSeq, expected, self.window) == True:
+            index = expected + (wireSeq - expected) % segment.space()
+
+            if index >= self.buf.base + self.buf.size:
+                segment.traceDrop(wireSeq, "window")
+                if expected > 0:
+                    self._sendAck(segment.mask(expected - 1), segment.FLAG_ACK)
+                return
+            
+            seg.seqNum = index
+            self.buf.putSeqNum(seg, index)
+            self._sendAck(wireSeq, segment.FLAG_ACK)
+
+        elif segment.inWindow(wireSeq, expected - self.window, self.window) == True:
+            segment.traceDrop(wireSeq, "dup")
+            self._sendAck(wireSeq, segment.FLAG_ACK)
+
+        else:
+            segment.traceDrop(wireSeq, "window")
+
+    def _sendAck(self, ackNum, flags):
+        free = self.buf.freeSlots()
+        ack = RDTSegment(ackNum=ackNum, flags=flags, rcvWin=free)
+        self.sock.sendto(ack.pack(), self.channelAddr)
+        expected = self.buf.firstEmpty()
+        segment.traceSend(ack, expected, expected, free)
 
     def receive(self):
         """Return one segment's payload, in order, blocking until there is one.
@@ -121,6 +205,7 @@ class Receiver:
         seg = self.buf.getNext()
         if seg is None:
             return None
+        
         segment.traceDeliver(seg.seqNum, seg.length)
         return seg.payload
 
@@ -133,7 +218,16 @@ class Receiver:
         left to answer. Wait a bounded time, answer any further FIN, and only
         then return.
         """
-        raise NotImplementedError
+        if self.gotFin == False:
+            return False
+
+        done = False
+        while done == False:
+            time.sleep(0.05)
+            if time.monotonic() - self.lastFinTime >= self.linger:
+                done = True
+
+        return True
 
 
 # ============================================================================

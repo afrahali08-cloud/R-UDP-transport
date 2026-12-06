@@ -65,13 +65,16 @@ class Sender:
         self.sock = sock
         self.channelAddr = channelAddr
         self.protocol = protocol
-        self.window = config.WINDOW
+        self.window = segment.checkWindow(protocol)
         self.buf = RdtBuffer(self.window)
         self.lock = threading.Lock()
 
-        # Application owns nextIndex. Network thread owns deadline.
+        # Application owns nextIndex. self.lock protects deadline and seg.deadline.
         self.nextIndex = 0
         self.deadline = None
+        self.lastAckTime = time.monotonic()
+        self.giveUp = 20 * config.RTO_INIT
+        self.failed = None
 
     def start(self):
         """Start the network thread.
@@ -96,17 +99,22 @@ class Sender:
         while running == True:
             try:
                 self._poll()
+
             except OSError:
+                if self.failed == None:
+                    self.failed = "socket error"
                 self.buf.close()
                 running = False
 
     def _poll(self):
         gotData = False
         data = None
+
         try:
             data, _ = self.sock.recvfrom(65535)
             gotData = True
-        except socket.timeout:
+
+        except (socket.timeout, ConnectionResetError):
             gotData = False
 
         if gotData == True:
@@ -121,59 +129,108 @@ class Sender:
                 segment.traceCorrupt(-1)
             else:
                 segment.traceDrop(-1, reason)
+            
             return
 
         ack = RDTSegment.unpack(data)
-        if ack.isAck == False:
+        if not ack.isAck:
             return
+
+        self.lastAckTime = time.monotonic()
 
         newLimit = ack.rcvWin
         if newLimit > self.window:
             newLimit = self.window
+
         self.buf.setLimit(newLimit)
 
         base = self.buf.base
-        segment.traceRecv(ack, base, self.buf.next, self.buf.limit)
+        nextSeq = self.buf.next
+        segment.traceRecv(ack, base, nextSeq, self.buf.limit)
 
-        if ack.ackNum < base:
+        if segment.inWindow(ack.ackNum, base, nextSeq - base) == False:
             return
+        
+        index = base + (ack.ackNum - base) % segment.space()
 
-        i = base
-        while i <= ack.ackNum:
-            self.buf.markAcked(i)
-            i = i + 1
+        if self.protocol == "gbn":
+            i = base
+            while i <= index:
+                self.buf.markAcked(i)
+                i = i + 1
 
-        self.lock.acquire()
-        if self.buf.outstanding() == 0:
-            self.deadline = None
+            self.lock.acquire()
+            if self.buf.outstanding() == 0:
+                self.deadline = None
+            else:
+                self.deadline = time.monotonic() + config.RTO_INIT
+
+            self.lock.release()
+
         else:
-            self.deadline = time.monotonic() + config.RTO_INIT
-        self.lock.release()
+            seg = self.buf.get(index)
+            if seg != None:
+                self.lock.acquire()
+                seg.deadline = None
+                self.lock.release()
+                self.buf.markAcked(index)
 
     def _checkTimer(self):
         now = time.monotonic()
-        timedOut = False
 
-        self.lock.acquire()
-        if self.deadline != None and now >= self.deadline:
-            timedOut = True
-            self.deadline = now + config.RTO_INIT
-        self.lock.release()
+        if self.buf.outstanding() > 0 and now - self.lastAckTime > self.giveUp:
+            if self.failed == None:
+                self.failed = "no ACK from the receiver for %.1f seconds" % self.giveUp
+                self.buf.close()
 
-        if timedOut == False:
             return
 
         base = self.buf.base
         nextSeq = self.buf.next
-        segment.traceTimeout(base, base, nextSeq)
 
-        i = base
-        while i < nextSeq:
-            seg = self.buf.get(i)
-            if seg != None:
-                self.sock.sendto(seg.pack(), self.channelAddr)
-                segment.traceSend(seg, base, nextSeq, self.buf.limit)
-            i = i + 1
+        if self.protocol == "gbn":
+            timedOut = False
+
+            self.lock.acquire()
+            if self.deadline is not None and now >= self.deadline:
+                timedOut = True
+                self.deadline = now + config.RTO_INIT
+
+            self.lock.release()
+
+            if not timedOut:
+                return
+
+            segment.traceTimeout(segment.mask(base), base, nextSeq)
+
+            i = base
+            while i < nextSeq:
+                seg = self.buf.get(i)
+                if seg != None:
+                    self.sock.sendto(seg.pack(), self.channelAddr)
+                    segment.traceSend(seg, base, nextSeq, self.buf.limit)
+
+                i = i + 1
+
+        else:
+            i = base
+            while i < nextSeq:
+                seg = self.buf.get(i)
+                if seg != None and seg.acked == False:
+                    expired = False
+                    self.lock.acquire()
+
+                    if seg.deadline != None and now >= seg.deadline:
+                        expired = True
+                        seg.deadline = now + config.RTO_INIT
+
+                    self.lock.release()
+
+                    if expired == True:
+                        segment.traceTimeout(seg.seqNum, base, nextSeq)
+                        self.sock.sendto(seg.pack(), self.channelAddr)
+                        segment.traceSend(seg, base, nextSeq, self.buf.limit)
+                i = i + 1
 
     def send(self, payload):
         """Hand one segment's worth of data to the protocol.
@@ -186,7 +243,7 @@ class Sender:
         reopen it, because there is nothing left to acknowledge. After
         config.PERSIST seconds, transmit anyway.
         """
-        seg = RDTSegment(seqNum=self.nextIndex, payload=payload)
+        seg = RDTSegment(seqNum=segment.mask(self.nextIndex), payload=payload)
 
         placed = False
         while placed == False:
@@ -194,19 +251,29 @@ class Sender:
             if placed == False:
                 if self.buf.closed == True:
                     return False
+                
                 if self.buf.limit == 0 and self.buf.outstanding() == 0:
                     placed = self.buf.putNext(seg, force=True)
 
         self.nextIndex = self.nextIndex + 1
+        self._transmit(seg)
+        return True
+
+    def _transmit(self, seg):
+        if self.buf.outstanding() == 1:
+            self.lastAckTime = time.monotonic()
+
         self.sock.sendto(seg.pack(), self.channelAddr)
         segment.traceSend(seg, self.buf.base, self.buf.next, self.buf.limit)
 
         self.lock.acquire()
-        if self.deadline == None:
-            self.deadline = time.monotonic() + config.RTO_INIT
-        self.lock.release()
+        if self.protocol == "gbn":
+            if self.deadline == None:
+                self.deadline = time.monotonic() + config.RTO_INIT
+        else:
+            seg.deadline = time.monotonic() + config.RTO_INIT
 
-        return True
+        self.lock.release()
 
     def close(self):
         """Wait for every segment to be acknowledged, then take the connection
@@ -214,7 +281,34 @@ class Sender:
         has been acknowledged. Return False if the connection could not be
         closed. Must return within a bounded time in either case.
         """
-        raise NotImplementedError
+        done = False
+        while done == False:
+            if self.failed != None:
+                return False
+            
+            if self.buf.outstanding() == 0:
+                done = True
+
+            else:
+                time.sleep(0.01)
+
+        fin = RDTSegment(seqNum=segment.mask(self.nextIndex), flags=segment.FLAG_FIN)
+        self.buf.putNext(fin, force=True)
+        self.nextIndex = self.nextIndex + 1
+        self._transmit(fin)
+
+        done = False
+        while done == False:
+            if self.failed != None:
+                return False
+            
+            if self.buf.outstanding() == 0:
+                done = True
+                
+            else:
+                time.sleep(0.01)
+
+        return True
 
 
 # ============================================================================

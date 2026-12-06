@@ -46,9 +46,11 @@ def checksum(data):
     """
     if len(data) % 2:
         data += b"\0"
+
     total = sum((data[i] << 8) | data[i + 1] for i in range(0, len(data), 2))
     while total >> 16:
         total = (total & 0xFFFF) + (total >> 16)
+
     return (~total) & 0xFFFF
 
 
@@ -68,6 +70,7 @@ class RDTSegment:
         # Bookkeeping, not header fields. These never reach the wire; they are
         # here because the natural place to record what has happened to a
         # segment is on the segment.
+
         self.acked = False    # an ACK for this segment has arrived
         self.deadline = None  # when its retransmission timer expires
 
@@ -154,7 +157,11 @@ def inWindow(x, base, n):
     space. Comparing sequence numbers with < instead gives the right answer
     only while the space is large enough never to wrap.
     """
-    raise NotImplementedError
+    distance = (x - base) % space()
+    if distance < n:
+        return True
+    
+    return False
 
 
 def windowLimit(protocol):
@@ -164,7 +171,10 @@ def windowLimit(protocol):
     and the other needs half of it. Work out which, and why, before you write
     this: the reason is a question you will be asked.
     """
-    raise NotImplementedError
+    if protocol == "gbn":
+        return space() - 1
+    
+    return space() // 2
 
 
 # --- GIVEN WINDOW CHECK - do not modify ---
@@ -182,6 +192,7 @@ def checkWindow(protocol):
         sys.exit("config error: %s with SEQ_BITS=%d allows a window of at most %d, "
                  "but WINDOW is %d. Reduce WINDOW or raise SEQ_BITS."
                  % (protocol, config.SEQ_BITS, limit, want))
+        
     return want
 # --- END GIVEN WINDOW CHECK ---
 
