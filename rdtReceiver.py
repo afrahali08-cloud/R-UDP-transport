@@ -130,6 +130,7 @@ class Receiver:
                     segment.traceDrop(seg.seqNum, "window")
                     return
 
+                self.lastFinTime = time.monotonic()
                 self.gotFin = True
                 self.finSeq = seg.seqNum
                 self.buf.close()
