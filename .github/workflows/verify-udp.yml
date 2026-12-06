@@ -1,0 +1,32 @@
+name: Verify UDP
+on:
+  push:
+    branches: [verify-final-udp]
+permissions:
+  contents: read
+jobs:
+  transfer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: Rdt
+      - working-directory: Rdt
+        run: |
+          python3 --version
+          python3 checkSetup.py
+          sed -i 's/^SEQ_BITS = 16/SEQ_BITS = 4/' config.py
+          head -c 102400 /dev/urandom > input.bin
+          python3 -u channel.py --profile hostile --quiet > channel.log 2>&1 &
+          channel=$!
+          trap 'kill "$channel" 2>/dev/null || true' EXIT
+          sleep 0.5
+          python3 rdtReceiver.py --channel 51002 --out output.bin --protocol sr --trace recv.log &
+          receiver=$!
+          sleep 0.3
+          timeout 180 python3 rdtSender.py --channel 51001 --in input.bin --protocol sr --trace send.log
+          wait "$receiver"
+          cmp input.bin output.bin
+          test "$(grep -c ev=DELIVER recv.log)" = 1024
+          tail -5 recv.log
