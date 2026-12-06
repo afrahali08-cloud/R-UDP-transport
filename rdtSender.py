@@ -111,8 +111,8 @@ class Sender:
         data = None
 
         try:
-            data, _ = self.sock.recvfrom(65535)
-            gotData = True
+            data, addr = self.sock.recvfrom(65535)
+            gotData = addr == self.channelAddr
 
         except (socket.timeout, ConnectionResetError):
             gotData = False
@@ -133,25 +133,22 @@ class Sender:
             return
 
         ack = RDTSegment.unpack(data)
-        if not ack.isAck:
+        if not ack.isAck or ack.length:
             return
 
+        with self.buf.cv:
+            base, nextSeq = self.buf.base, self.buf.next
+            index = base + (ack.ackNum - base) % segment.space()
+            pending = self.buf.get(index)
+            valid = (ack.ackNum < segment.space()
+                     and segment.inWindow(ack.ackNum, base, nextSeq - base) and pending is not None
+                     and not pending.acked and pending.isFin == ack.isFin)
+            if valid:
+                self.buf.setLimit(min(ack.rcvWin, self.window))
+            segment.traceRecv(ack, base, nextSeq, self.buf.limit)
+        if not valid:
+            return
         self.lastAckTime = time.monotonic()
-
-        newLimit = ack.rcvWin
-        if newLimit > self.window:
-            newLimit = self.window
-
-        self.buf.setLimit(newLimit)
-
-        base = self.buf.base
-        nextSeq = self.buf.next
-        segment.traceRecv(ack, base, nextSeq, self.buf.limit)
-
-        if segment.inWindow(ack.ackNum, base, nextSeq - base) == False:
-            return
-        
-        index = base + (ack.ackNum - base) % segment.space()
 
         if self.protocol == "gbn":
             i = base
