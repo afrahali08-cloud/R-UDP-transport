@@ -70,7 +70,10 @@ class Sender:
         self.lock = threading.Lock()
 
         # Application owns nextIndex. self.lock protects deadline and seg.deadline.
-        self.cwnd = 1.0 if protocol == "gbn" else None
+        # The handout selects the bonus experiment with both buffers set to 64.
+        bonus = getattr(config, "CONGESTION_CONTROL",
+                        config.WINDOW == 64 and config.RCV_BUF == 64)
+        self.cwnd = 1.0 if protocol == "gbn" and bonus else None
         self.ssthresh = self.window
         self.advertised = self.window
         self.duplicateAcks = 0
@@ -230,10 +233,11 @@ class Sender:
             if not timedOut:
                 return
 
-            self.ssthresh = max(2, self.cwnd / 2)
-            self.cwnd = 1.0
-            self.duplicateAcks = 0
-            self._limitWindow()
+            if self.cwnd is not None:
+                self.ssthresh = max(2, self.cwnd / 2)
+                self.cwnd = 1.0
+                self.duplicateAcks = 0
+                self._limitWindow()
             segment.traceTimeout(segment.mask(base), base, nextSeq)
 
             i = base
