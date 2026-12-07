@@ -70,6 +70,12 @@ class Sender:
         self.lock = threading.Lock()
 
         # Application owns nextIndex. self.lock protects deadline and seg.deadline.
+        self.cwnd = 1.0 if protocol == "gbn" else None
+        self.ssthresh = self.window
+        self.advertised = self.window
+        self.duplicateAcks = 0
+        if self.cwnd is not None:
+            self.buf.setLimit(1)
         self.nextIndex = 0
         self.deadline = None
         self.lastAckTime = time.monotonic()
@@ -144,9 +150,28 @@ class Sender:
                      and segment.inWindow(ack.ackNum, base, nextSeq - base) and pending is not None
                      and not pending.acked and pending.isFin == ack.isFin)
             if valid:
-                self.buf.setLimit(min(ack.rcvWin, self.window))
+                self.advertised = ack.rcvWin
+                if self.cwnd is None:
+                    self.buf.setLimit(min(ack.rcvWin, self.window))
+                else:
+                    self.duplicateAcks = 0
+                    if not ack.isFin:
+                        self.cwnd += 1 if self.cwnd < self.ssthresh else 1 / self.cwnd
+                    self._limitWindow()
             segment.traceRecv(ack, base, nextSeq, self.buf.limit)
         if not valid:
+            if (self.cwnd is not None and not ack.isFin and base > 0 and base < nextSeq
+                    and ack.ackNum == segment.mask(base - 1)):
+                self.duplicateAcks += 1
+                oldest = self.buf.get(base)
+                if self.duplicateAcks == 3 and oldest is not None and not oldest.isFin:
+                    self.ssthresh = max(2, self.cwnd / 2)
+                    self.cwnd = self.ssthresh
+                    self._limitWindow()
+                    self.sock.sendto(oldest.pack(), self.channelAddr)
+                    self._traceSend(oldest, base, nextSeq)
+                    with self.lock:
+                        self.deadline = time.monotonic() + config.RTO_INIT
             return
         self.lastAckTime = time.monotonic()
 
@@ -171,6 +196,13 @@ class Sender:
                 seg.deadline = None
                 self.lock.release()
                 self.buf.markAcked(index)
+
+    def _limitWindow(self):
+        self.buf.setLimit(min(self.window, self.advertised, int(self.cwnd)))
+
+    def _traceSend(self, seg, base, nextSeq):
+        cwnd = None if self.cwnd is None else int(self.cwnd)
+        segment.traceSend(seg, base, nextSeq, self.buf.limit, cwnd=cwnd)
 
     def _checkTimer(self):
         now = time.monotonic()
@@ -198,6 +230,10 @@ class Sender:
             if not timedOut:
                 return
 
+            self.ssthresh = max(2, self.cwnd / 2)
+            self.cwnd = 1.0
+            self.duplicateAcks = 0
+            self._limitWindow()
             segment.traceTimeout(segment.mask(base), base, nextSeq)
 
             i = base
@@ -205,7 +241,7 @@ class Sender:
                 seg = self.buf.get(i)
                 if seg != None:
                     self.sock.sendto(seg.pack(), self.channelAddr)
-                    segment.traceSend(seg, base, nextSeq, self.buf.limit)
+                    self._traceSend(seg, base, nextSeq)
 
                 i = i + 1
 
@@ -226,7 +262,7 @@ class Sender:
                     if expired == True:
                         segment.traceTimeout(seg.seqNum, base, nextSeq)
                         self.sock.sendto(seg.pack(), self.channelAddr)
-                        segment.traceSend(seg, base, nextSeq, self.buf.limit)
+                        self._traceSend(seg, base, nextSeq)
                 i = i + 1
 
     def send(self, payload):
@@ -261,7 +297,7 @@ class Sender:
             self.lastAckTime = time.monotonic()
 
         self.sock.sendto(seg.pack(), self.channelAddr)
-        segment.traceSend(seg, self.buf.base, self.buf.next, self.buf.limit)
+        self._traceSend(seg, self.buf.base, self.buf.next)
 
         self.lock.acquire()
         if self.protocol == "gbn":
